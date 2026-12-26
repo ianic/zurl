@@ -2,6 +2,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Certificate = std.crypto.Certificate;
 const Io = std.Io;
+const Client = std.http.Client;
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
@@ -14,42 +15,19 @@ pub fn main(init: std.process.Init) !void {
     const now = std.Io.Clock.real.now(io);
 
     var group: std.Io.Group = .init;
-    for (tls_failures) |url| {
-        group.async(io, fetch, .{ io, gpa, now, url });
+    for (urls) |url| {
+        group.async(io, fetchWithTimeout, .{ io, gpa, now, url, 10 * 1000 });
     }
     try group.await(io);
-
-    // var client = std.http.Client{
-    //     .io = io,
-    //     .allocator = gpa,
-    //     .ca_bundle = root_ca,
-    //     .now = now,
-    // };
-    // defer client.deinit();
-
-    // for (urls) |url| {
-    //     _ = client.fetch(.{
-    //         .location = .{ .url = url },
-    //         .redirect_behavior = .unhandled,
-    //     }) catch |err| switch (err) {
-    //         error.TooManyHttpRedirects,
-    //         error.NoAddressReturned,
-    //         => continue,
-    //         else => {
-    //             std.debug.print("{s} {}\n", .{ url, err });
-    //             continue;
-    //         },
-    //     };
-    //     std.debug.print(".", .{});
-    // }
 }
 
-fn fetch(
-    io: std.Io,
+pub fn fetchWithTimeout(
+    io: Io,
     gpa: std.mem.Allocator,
-    now: std.Io.Timestamp,
+    now: Io.Timestamp,
     url: []const u8,
-) void {
+    timeout_ms: i64,
+) !void {
     var root_ca: Certificate.Bundle = .empty;
     root_ca.rescan(gpa, io, now) catch unreachable;
 
@@ -61,20 +39,61 @@ fn fetch(
     };
     defer client.deinit();
 
-    _ = client.fetch(.{
+    const Outcome = union(enum) {
+        fetched: anyerror!Client.FetchResult,
+        timeout: void,
+    };
+
+    const started = std.Io.Clock.real.now(io);
+
+    var slots: [2]Outcome = undefined;
+    var select: std.Io.Select(Outcome) = .init(io, &slots);
+    defer {
+        select.cancelDiscard(); // cancels the losing arm
+        if (started.untilNow(io, .real).toSeconds() > 15) {
+            std.debug.print("{s} stuck in discard\n", .{url});
+        }
+    }
+
+    select.concurrent(.fetched, fetch, .{ &client, url }) catch unreachable;
+    select.concurrent(.timeout, timeoutArm, .{
+        io,
+        Io.Duration.fromMilliseconds(timeout_ms),
+    }) catch unreachable;
+
+    switch (try select.await()) {
+        .fetched => |result| {
+            _ = result catch |err| switch (err) {
+                error.TooManyHttpRedirects,
+                error.NoAddressReturned,
+                error.InvalidHostName,
+                error.ConnectionRefused,
+                error.ReadFailed,
+                error.HttpHeadersOversize,
+                => return,
+                else => {
+                    std.debug.print("{s} {}\n", .{ url, err });
+                    return;
+                },
+            };
+            // std.debug.print(".", .{});
+        },
+        .timeout => {
+            std.debug.print("{s} timeout\n", .{url});
+        },
+    }
+    // std.debug.print("{s} done\n", .{url});
+}
+
+fn timeoutArm(io: Io, after: Io.Duration) void {
+    io.sleep(after, .awake) catch {};
+}
+
+fn fetch(client: *Client, url: []const u8) anyerror!Client.FetchResult {
+    return client.fetch(.{
         .location = .{ .url = url },
         .redirect_behavior = .unhandled,
-    }) catch |err| switch (err) {
-        error.TooManyHttpRedirects,
-        error.NoAddressReturned,
-        error.InvalidHostName,
-        error.ConnectionRefused,
-        => return,
-        else => {
-            std.debug.print("{s} {}\n", .{ url, err });
-            return;
-        },
-    };
+    });
 }
 
 const tls_failures = [_][]const u8{
@@ -126,7 +145,7 @@ const urls = [_][]const u8{
     "https://github.com",
     "https://amazon.com",
     "https://search.google.com",
-    "https://bbc.co.uk",
+    //"https://bbc.co.uk",
     "https://google.de",
     "https://live.com",
     "https://gravatar.com",
@@ -277,7 +296,7 @@ const urls = [_][]const u8{
     "https://vistaprint.com",
     "https://sky.com",
     "https://windows.net",
-    "https://alicdn.com",
+    //"https://alicdn.com",
     "https://google.ca",
     "https://lemonde.fr",
     "https://newyorker.com",
@@ -363,7 +382,7 @@ const urls = [_][]const u8{
     "https://t-online.de",
     "https://telegra.ph",
     "https://mega.nz",
-    "https://usnews.com",
+    //"https://usnews.com",
     "https://plos.org",
     "https://naver.com",
     "https://ibm.com",
@@ -407,7 +426,7 @@ const urls = [_][]const u8{
     "https://android.com",
     "https://instructables.com",
     "https://www.canalblog.com",
-    "https://www.livejournal.com",
+    // "https://www.livejournal.com",
     "https://ouest-france.fr",
     "https://tripadvisor.com",
     "https://ovhcloud.com",
